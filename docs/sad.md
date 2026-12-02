@@ -412,6 +412,22 @@ sum(cache_hits_total) / (sum(cache_hits_total) + sum(cache_misses_total))
 
 Legenda: Taxa de acerto do cache próxima de 90%, reduzindo chamadas às seguradoras.
 
+#### Estado do circuit breaker no tempo (Prometheus)
+
+```promql
+sum by (partner) (circuit_breaker_transitions_total{to="open"})
+-
+(
+  sum by (partner) (circuit_breaker_transitions_total{from="open"})
+  or on (partner)
+  sum by (partner) (circuit_breaker_transitions_total{to="open"}) * 0
+)
+```
+
+![estado do breaker no depois](/docs/evidencias/depois-breaker-estado.png)
+
+Legenda: Estado do breaker por parceira, com 1 para aberto e 0 para fechado ou meio-aberto. O valor é a diferença entre as entradas e as saídas do estado aberto. O `or ... * 0` cobre o período antes da primeira saída, quando a série `from="open"` ainda não existe. A coleta é uma execução separada da carga acima. O circuito da `partner-flaky` abriu durante o `make reproduce`. A cada ~30 s o breaker passa a meio-aberto e volta a abrir, porque as sondas recebem 503 reais da `partner-flaky` (40% de falha). A recuperação foi simulada: a `partner-flaky` foi reiniciada com `PARTNER_FAILURE_RATE=0`, por override do Compose, fora do perfil padrão. Em seguida o circuito fechou após 3 sondas com sucesso (`breakerProbes = 3`), que é a queda para 0 no gráfico. O print mostra os últimos minutos, com o circuito já aberto, até o fechamento. A série só existe a partir da primeira transição, por isso não há 0 antes da abertura. A métrica é exportada a cada 10 s e o Prometheus raspa a cada 5 s, então os meio-abertos curtos não aparecem no gráfico.
+
 #### Trace com circuito aberto e timeout (Jaeger, Last Hour)
 
 Export completo: [`/docs/evidencias/depois-trace-breaker-open-timeout.json`](/docs/evidencias/depois-trace-breaker-open-timeout.json).
@@ -655,7 +671,7 @@ Cada mecanismo aponta para o arquivo onde nasce, a biblioteca usada e o teste qu
 
 Três sinais, todos já emitidos pela aplicação ([seção 5](#5-implementação)):
 
-- **Estado do breaker por parceira:** `circuit_breaker_transitions_total` (atributos `partner`, `from`, `to`), mais o evento `circuit_breaker_rejected` no Jaeger.
+- **Estado do breaker por parceira:** `circuit_breaker_transitions_total` (atributos `partner`, `from`, `to`), mais o evento `circuit_breaker_rejected` no Jaeger. O estado no tempo sai da consulta da [seção 3.4](#estado-do-circuit-breaker-no-tempo-prometheus).
 - **Hit rate do cache:** `sum(cache_hits_total) / (sum(cache_hits_total) + sum(cache_misses_total))`.
 - **Latência por parceira:** `http_client_request_duration_seconds`, agrupada por `server_address`.
 
@@ -686,7 +702,7 @@ Não há outros painéis. Cada sinal sustenta um requisito da [seção 3.3](#33-
 
 **O que fazer:**
 
-1. Confirmar no Prometheus que o estado é `open` e há quanto tempo.
+1. Confirmar no Prometheus que o estado é `open` e há quanto tempo, com a consulta do estado do breaker da [seção 3.4](#estado-do-circuit-breaker-no-tempo-prometheus).
 2. Abrir um trace no Jaeger (`Last Hour`) e verificar que não há span de saída para a parceira: É o evento `circuit_breaker_rejected`.
 3. Verificar o hit rate. Se estiver baixo, há mais chamadas simultâneas chegando à parceira (L-01), e a causa pode ser o Redis.
 4. Aguardar. O circuito fica aberto 30 s, libera três requisições de prova e fecha após três sucessos (D-02).
