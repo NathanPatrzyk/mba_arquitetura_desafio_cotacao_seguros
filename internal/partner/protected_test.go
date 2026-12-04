@@ -3,10 +3,14 @@ package partner
 import (
 	"context"
 	"errors"
+	"runtime"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/sony/gobreaker/v2"
+	"go.opentelemetry.io/otel/metric"
 
 	"github.com/GuilhermeOliveira591/mba_arquitetura_desafio_cotacao_seguros/internal/platform"
 )
@@ -190,4 +194,150 @@ func TestProtectedClientPassesThroughAPartnerWithoutBreaker(t *testing.T) {
 	if _, ok := client.State("partner-new"); ok {
 		t.Fatal("a partner without a breaker must not report a state")
 	}
+}
+
+const recoveryOpenTimeout = time.Millisecond
+
+type transitionLog struct {
+	mu      sync.Mutex
+	changes []string
+}
+
+func (l *transitionLog) record(from, to gobreaker.State) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.changes = append(l.changes, from.String()+" -> "+to.String())
+}
+
+func (l *transitionLog) snapshot() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.changes)
+}
+
+func newRecoveringClient(next Caller, p platform.Partner, transitions metric.Int64Counter) (*ProtectedClient, *transitionLog) {
+	log := &transitionLog{}
+	settings := breakerSettings(p.Name, transitions)
+	settings.Timeout = recoveryOpenTimeout
+	onStateChange := settings.OnStateChange
+	settings.OnStateChange = func(name string, from, to gobreaker.State) {
+		onStateChange(name, from, to)
+		log.record(from, to)
+	}
+	breakers := map[string]*gobreaker.CircuitBreaker[Quote]{p.Name: gobreaker.NewCircuitBreaker[Quote](settings)}
+	return &ProtectedClient{next: next, breakers: breakers}, log
+}
+
+func waitForHalfOpen(t *testing.T, client *ProtectedClient, partner string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if got, _ := client.State(partner); got == gobreaker.StateHalfOpen {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s never left the open state after the open timeout", partner)
+		}
+		runtime.Gosched()
+	}
+}
+
+func expectTransitions(t *testing.T, log *transitionLog, want ...string) {
+	t.Helper()
+	if got := log.snapshot(); !slices.Equal(got, want) {
+		t.Fatalf("transitions = %q, want %q", got, want)
+	}
+}
+
+func TestProtectedClientClosesAfterThreeSuccessfulProbesOnceTheOpenTimeoutElapses(t *testing.T) {
+	flaky := platform.Partner{Name: "partner-flaky"}
+	stub := newStubCaller(failingCalls(1, 2, 3, 4, 5))
+	client, log := newRecoveringClient(stub, flaky, nil)
+
+	callN(client, flaky, breakerMinFailures)
+	waitForHalfOpen(t, client, "partner-flaky")
+
+	callN(client, flaky, breakerProbes-1)
+	expectState(t, client, "partner-flaky", gobreaker.StateHalfOpen)
+
+	callN(client, flaky, 1)
+	expectState(t, client, "partner-flaky", gobreaker.StateClosed)
+
+	if stub.calls["partner-flaky"] != breakerMinFailures+breakerProbes {
+		t.Fatalf("partner called %d times, want %d", stub.calls["partner-flaky"], breakerMinFailures+breakerProbes)
+	}
+	expectTransitions(t, log, "closed -> open", "open -> half-open", "half-open -> closed")
+}
+
+func TestProtectedClientReopensOnAFailedProbe(t *testing.T) {
+	flaky := platform.Partner{Name: "partner-flaky"}
+	stub := newStubCaller(failingCalls(1, 2, 3, 4, 5, 7))
+	client, log := newRecoveringClient(stub, flaky, nil)
+
+	callN(client, flaky, breakerMinFailures)
+	waitForHalfOpen(t, client, "partner-flaky")
+
+	callN(client, flaky, 1)
+	expectState(t, client, "partner-flaky", gobreaker.StateHalfOpen)
+
+	_, err := client.Quote(context.Background(), flaky, nil)
+
+	var failure *Error
+	if !errors.As(err, &failure) || failure.CircuitOpen || failure.Status != 503 {
+		t.Fatalf("a failed probe must surface the partner error, got %v", err)
+	}
+	expectTransitions(t, log, "closed -> open", "open -> half-open", "half-open -> open")
+}
+
+type gatedCaller struct {
+	entered chan struct{}
+	release chan struct{}
+}
+
+func newGatedCaller() *gatedCaller {
+	return &gatedCaller{entered: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (g *gatedCaller) Quote(_ context.Context, p platform.Partner, _ any) (Quote, error) {
+	g.entered <- struct{}{}
+	<-g.release
+	return Quote{Partner: p.Name}, nil
+}
+
+func halfOpenClientWithBlockedProbes(t *testing.T, p platform.Partner) (*ProtectedClient, *sync.WaitGroup, *gatedCaller) {
+	t.Helper()
+	gate := newGatedCaller()
+	opener := newStubCaller(alwaysFail(&Error{Partner: p.Name, Status: 503}))
+	client, _ := newRecoveringClient(opener, p, nil)
+
+	callN(client, p, breakerMinFailures)
+	waitForHalfOpen(t, client, p.Name)
+
+	client.next = gate
+	var probes sync.WaitGroup
+	for i := 0; i < breakerProbes; i++ {
+		probes.Add(1)
+		go func() {
+			defer probes.Done()
+			_, _ = client.Quote(context.Background(), p, nil)
+		}()
+		<-gate.entered
+	}
+	return client, &probes, gate
+}
+
+func TestProtectedClientRejectsProbesBeyondMaxRequestsWhileHalfOpen(t *testing.T) {
+	flaky := platform.Partner{Name: "partner-flaky"}
+	client, probes, gate := halfOpenClientWithBlockedProbes(t, flaky)
+
+	_, err := client.Quote(context.Background(), flaky, nil)
+
+	close(gate.release)
+	probes.Wait()
+
+	var failure *Error
+	if !errors.As(err, &failure) || !failure.CircuitOpen || !errors.Is(err, gobreaker.ErrTooManyRequests) {
+		t.Fatalf("expected a circuit-open *Error caused by too many requests, got %v", err)
+	}
+	expectState(t, client, "partner-flaky", gobreaker.StateClosed)
 }

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/GuilhermeOliveira591/mba_arquitetura_desafio_cotacao_seguros/internal/platform"
 )
@@ -96,5 +97,104 @@ func TestQuoteHonoursCancellation(t *testing.T) {
 
 	if _, err := NewClient().Quote(ctx, p, map[string]string{}); err == nil {
 		t.Fatal("cancelled context did not interrupt the call")
+	}
+}
+
+const shortTimeout = 50 * time.Millisecond
+
+func clientWithTimeout(timeout time.Duration) *Client {
+	client := NewClient()
+	client.timeout = timeout
+	return client
+}
+
+func stallUntilReleased(r *http.Request, release <-chan struct{}) {
+	select {
+	case <-r.Context().Done():
+	case <-release:
+	}
+}
+
+func expectTimeoutError(t *testing.T, err error, elapsed time.Duration) {
+	t.Helper()
+	var failure *Error
+	if !errors.As(err, &failure) {
+		t.Fatalf("error %v is not a *partner.Error", err)
+	}
+	if !failure.Timeout || failure.CircuitOpen {
+		t.Fatalf("error must be marked as timeout only: %+v", failure)
+	}
+	if failure.Partner != "partner-flaky" || failure.Reason != "timeout after 50ms" {
+		t.Fatalf("error does not identify the timeout: %+v", failure)
+	}
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("error %v does not wrap context.DeadlineExceeded", err)
+	}
+	if elapsed >= defaultTimeout {
+		t.Fatalf("call took %s, want it bounded by the configured %s", elapsed, shortTimeout)
+	}
+}
+
+func TestDefaultTimeoutIsTwoSeconds(t *testing.T) {
+	if defaultTimeout != 2*time.Second {
+		t.Fatalf("defaultTimeout = %s, want 2s", defaultTimeout)
+	}
+	if got := NewClient().timeout; got != defaultTimeout {
+		t.Fatalf("NewClient timeout = %s, want %s", got, defaultTimeout)
+	}
+}
+
+func TestQuoteTimesOutWhenThePartnerDoesNotAnswerInTime(t *testing.T) {
+	release := make(chan struct{})
+	p, closeServer := testPartner(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		stallUntilReleased(r, release)
+	}))
+	defer closeServer()
+	defer close(release)
+
+	start := time.Now()
+	_, err := clientWithTimeout(shortTimeout).Quote(context.Background(), p, map[string]string{})
+
+	expectTimeoutError(t, err, time.Since(start))
+}
+
+func TestQuoteTimesOutWhenTheResponseBodyStalls(t *testing.T) {
+	release := make(chan struct{})
+	p, closeServer := testPartner(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"quote_id":`))
+		w.(http.Flusher).Flush()
+		stallUntilReleased(r, release)
+	}))
+	defer closeServer()
+	defer close(release)
+
+	start := time.Now()
+	_, err := clientWithTimeout(shortTimeout).Quote(context.Background(), p, map[string]string{})
+
+	expectTimeoutError(t, err, time.Since(start))
+}
+
+func TestQuoteDoesNotReportCancellationAsTimeout(t *testing.T) {
+	p, closeServer := testPartner(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer closeServer()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := NewClient().Quote(ctx, p, map[string]string{})
+
+	var failure *Error
+	if !errors.As(err, &failure) {
+		t.Fatalf("error %v is not a *partner.Error", err)
+	}
+	if failure.Timeout {
+		t.Fatalf("a cancelled call was reported as timeout: %+v", failure)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error %v does not wrap context.Canceled", err)
 	}
 }

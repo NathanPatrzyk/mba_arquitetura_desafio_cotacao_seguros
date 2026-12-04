@@ -322,7 +322,7 @@ A tolerância a partições é obrigatória: as parceiras são sistemas externos
 
 - **Hoje:** Não se aplica, porque não há cache integrado.
 - **Alvo:** Idade máxima de 3.600 s.
-- **Medição:** Campo `cache_age_seconds` (RF-03) e o teste `TestCache_HitMiss`, que avança o relógio 1 h + 1 s e verifica o miss.
+- **Medição:** Campo `cache_age_seconds` (RF-03), que expõe a idade de cada proposta servida do cache. Os testes `TestCacheDoesNotServeExpiredEntry` e `TestCacheWritesWithTheConfiguredTTL`, em `make test`. O primeiro avança o relógio injetado exatamente 1 h (`CacheTTL`) depois da gravação e verifica o miss, porque a entrada com idade igual ou maior que o TTL é descartada. O segundo verifica que a gravação no store usa expiração de 1 h.
 - **Origem do alvo:** TTL da D-05, abaixo do teto de 24 h.
 
 **Latência, preferida à consistência quando não há partição.**
@@ -347,7 +347,7 @@ A tolerância a partições é obrigatória: as parceiras são sistemas externos
 
 - **Hoje:** Não há cache. A única barreira é a lista de `TENANTS`, que devolve HTTP 403.
 - **Alvo:** Zero reutilizações de entrada de cache de outra corretora.
-- **Medição:** Os testes `TestCache_TenantIsolation` e `TestCacheKey_Deterministic`, em `make test`.
+- **Medição:** Os testes `TestCacheNeverServesAnotherTenant`, `TestCacheKeyDiffersByTenantPartnerAndRisk` e `TestServiceBuysAgainForAnotherTenant`, em `make test`. O primeiro grava uma entrada para a `corretora-a` e verifica o miss quando a `corretora-b` pede o mesmo risco. O segundo verifica que a chave muda com a corretora, a parceira ou o risco. O terceiro verifica, no `Quote Service`, que a mesma cotação pedida pela `corretora-b` volta às parceiras (6 consultas no total) e chega com origem `partner`.
 - **Origem do alvo:** LGPD. Um uso cruzado é incidente de dados pessoais, com dever de notificação à ANPD.
 
 #### 3.3.2. Dados importantes
@@ -600,31 +600,61 @@ Os quatro limites abaixo são conhecidos e ficam fora do escopo desta entrega.
 
 ### 5.1 Mapa de implementação
 
-Cada mecanismo aponta para o arquivo onde nasce, a biblioteca usada e o teste que o valida. Os parâmetros ficam nas decisões da [seção 4](#4-detalhamento-da-arquitetura).
+Cada mecanismo aponta para o arquivo onde nasce, a biblioteca usada e os testes que o validam. Os parâmetros ficam nas decisões da [seção 4](#4-detalhamento-da-arquitetura).
 
 **Timeout por chamada (D-03).**
 
 - **Arquivo:** [`internal/partner/client.go`](/internal/partner/client.go).
-- **Biblioteca:** `net/http`, com `http.Client{Timeout: 2 * time.Second}`.
-- **Teste:** `TestClient_Timeout` em [`internal/partner/client_test.go`](/internal/partner/client_test.go).
+- **Biblioteca:** `net/http` e `context`. Cada chamada roda sob `context.WithTimeout`, com `defaultTimeout = 2 * time.Second`, o que limita a conexão, a espera pela resposta e a leitura do corpo. O estouro vira um `*partner.Error` com `Timeout: true`, que o breaker conta como falha.
+- **Testes:** Em [`internal/partner/client_test.go`](/internal/partner/client_test.go):
+  - `TestDefaultTimeoutIsTwoSeconds`: O valor padrão é 2 s, e o `NewClient()` o usa.
+  - `TestQuoteTimesOutWhenThePartnerDoesNotAnswerInTime`: A parceira não responde, e o erro sai marcado com `Timeout: true`, envolvendo `context.DeadlineExceeded`.
+  - `TestQuoteTimesOutWhenTheResponseBodyStalls`: A parceira envia o cabeçalho e trava no meio do corpo, e o erro também sai como timeout.
+  - `TestQuoteDoesNotReportCancellationAsTimeout`: O cancelamento da requisição pela corretora não é marcado como timeout.
+- **Limite do teste:** Os dois testes de estouro reduzem o timeout para 50 ms, para não esperar 2 s. O valor de produção é verificado por `TestDefaultTimeoutIsTwoSeconds`.
 
 **Circuit breaker por parceira (D-01, D-02).**
 
 - **Arquivo:** [`internal/partner/protected.go`](/internal/partner/protected.go).
-- **Biblioteca:** `github.com/sony/gobreaker/v2` (D-08).
-- **Testes:** `TestBreaker_OpensOnBurst` (nove falhas consecutivas abrem o circuito) e `TestBreaker_RecoversAfterThreeSuccesses` (três sucessos no meio aberto fecham o circuito), em [`internal/partner/protected_test.go`](/internal/partner/protected_test.go).
+- **Biblioteca:** `github.com/sony/gobreaker/v2` (D-08). O circuito abre com pelo menos 5 falhas que representem pelo menos 50% das chamadas concluídas na janela de 30 s, em buckets de 3 s. Fica aberto por 30 s. No meio aberto, deixa passar até 3 provas e fecha após 3 sucessos. Cancelamentos não contam.
+- **Testes:** Em [`internal/partner/protected_test.go`](/internal/partner/protected_test.go):
+  - `TestShouldTripNeedsFiveFailuresAndHalfOfTheCompletedCalls`: Tabela do critério de abertura, incluindo a rajada de 9 falhas diluída em 111 sucessos, que não abre o circuito.
+  - `TestBreakerSettingsMatchTheDocumentedValues`: Janela de 30 s em buckets de 3 s, 30 s aberto e 3 provas.
+  - `TestProtectedClientOpensAfterFiveFailures`: Quatro falhas mantêm o circuito fechado, e a quinta o abre.
+  - `TestProtectedClientShortCircuitsWhileOpen`: Com o circuito aberto, a chamada é rejeitada com `CircuitOpen: true`, sem chegar à parceira.
+  - `TestProtectedClientStaysClosedBelowHalfOfTheCalls`: Cinco falhas em 11 chamadas não abrem o circuito.
+  - `TestProtectedClientIsolatesPartners`: O circuito aberto da `partner-flaky` não afeta a `partner-slow`.
+  - `TestProtectedClientCountsTimeoutsAsFailures`: Cinco timeouts abrem o circuito.
+  - `TestProtectedClientDoesNotCountCanceledCalls`: Trinta chamadas canceladas mantêm o circuito fechado.
+  - `TestProtectedClientClosesAfterThreeSuccessfulProbesOnceTheOpenTimeoutElapses`: Passado o tempo aberto, três provas bem-sucedidas fecham o circuito, com as transições `closed -> open`, `open -> half-open` e `half-open -> closed`.
+  - `TestProtectedClientReopensOnAFailedProbe`: Uma prova com falha reabre o circuito e devolve o erro da parceira.
+  - `TestProtectedClientRejectsProbesBeyondMaxRequestsWhileHalfOpen`: Com 3 provas em voo, a quarta chamada é rejeitada (`ErrTooManyRequests`).
+- **Limite do teste:** Os testes de recuperação reduzem o `Timeout` do breaker para 1 ms, porque o `gobreaker` v2.4.0 não aceita relógio injetado. Os 30 s em si são verificados por `TestBreakerSettingsMatchTheDocumentedValues`.
 
 **Cache por parceira e chave (D-04, D-05, D-06).**
 
 - **Arquivos:** [`internal/quotation/cache.go`](/internal/quotation/cache.go) (inclui `CacheKey()`) e [`internal/quotation/redis_store.go`](/internal/quotation/redis_store.go).
 - **Biblioteca:** `github.com/redis/go-redis/v9`.
-- **Testes:** `TestCache_HitMiss`, `TestCache_TenantIsolation` e `TestCacheKey_Deterministic`, em [`internal/quotation/cache_test.go`](/internal/quotation/cache_test.go).
+- **Testes:** Em [`internal/quotation/cache_test.go`](/internal/quotation/cache_test.go):
+  - `TestCacheKeyIsExactlyTheDocumentedFormat`: A chave é exatamente a da D-04.
+  - `TestCacheKeyDiffersByTenantPartnerAndRisk`: A chave muda com a corretora, a parceira ou o risco.
+  - `TestCacheKeyKeepsSeparatorsUnambiguous`: Um `:` dentro de um campo não cria separador novo na chave.
+  - `TestCacheReturnsStoredQuoteWithOriginAndAge`: O acerto preserva `quote_id` e prêmio e marca origem `cache` com a idade em segundos.
+  - `TestCacheNeverServesAnotherTenant`: A entrada de uma corretora é miss para outra.
+  - `TestCacheWritesWithTheConfiguredTTL`: A gravação usa expiração de 1 h.
+  - `TestCacheDoesNotServeExpiredEntry`: A entrada com idade de 1 h é miss.
+  - `TestCacheFailsOpenWhenStoreIsDown`: Com o Redis fora, o cache se comporta como miss, sem erro.
+  - `TestServiceBuysAgainForAnotherTenant`: No `Quote Service`, a mesma cotação de outra corretora volta às parceiras.
 
 **Fallback parcial e ordenação (D-07, RF-01, RF-04).**
 
 - **Arquivo:** [`internal/quotation/service.go`](/internal/quotation/service.go), em `Quote()` e `quoteFrom()`.
 - **Biblioteca:** Nenhuma, apenas `sort` da biblioteca padrão.
-- **Testes:** `TestService_PartialFallback_OnePartnerFails`, `TestService_AllFail_Returns503` e `TestService_QuotesSortedByPremium`, em [`internal/quotation/service_test.go`](/internal/quotation/service_test.go).
+- **Testes:**
+  - `TestPartialFallbackDropsTheFailingPartnerAndMarksTheResponseDegraded`: Sem a `partner-flaky`, a resposta traz as outras duas propostas ordenadas por prêmio, com `degraded: true` e `missing: ["partner-flaky"]`. Em [`internal/quotation/service_test.go`](/internal/quotation/service_test.go).
+  - `TestPartialFallbackReturnsNoQuotesWhenEveryPartnerFails`: Sem nenhuma parceira, o serviço devolve `ErrNoQuotes`. Em [`internal/quotation/service_test.go`](/internal/quotation/service_test.go).
+  - `TestQuotesReturns503WhenAllPartnersFailWithPartialFallback`: O handler traduz essa ausência em HTTP 503 com `no quotes available`. Em [`internal/quotation/handler_test.go`](/internal/quotation/handler_test.go).
+  - `TestQuoteAggregatesTheThreePartnersSortedByPremium`: As três propostas saem em ordem crescente de prêmio. Em [`internal/quotation/service_test.go`](/internal/quotation/service_test.go).
 
 **Instrumentação (RF-07).**
 
@@ -633,7 +663,18 @@ Cada mecanismo aponta para o arquivo onde nasce, a biblioteca usada e o teste qu
 - **Métricas:** `circuit_breaker.transitions` (atributos `partner`, `from`, `to`), `cache.hits` e `cache.misses` (atributos `tenant_id`, `partner`). No Prometheus aparecem como `circuit_breaker_transitions_total`, `cache_hits_total` e `cache_misses_total`.
 - **Eventos de trace:** `circuit_breaker_rejected` e `cache_hit`, sem CPF, placa ou `quote_id`.
 - **Latência por parceira:** Reaproveita `http_client_request_duration_seconds` (atributo `server_address`), emitida pelo `otelhttp` já configurado em [`internal/platform/telemetry.go`](/internal/platform/telemetry.go).
-- **Testes:** `TestBreaker_EmitsTransitionMetric`, `TestBreaker_RecordsRejectedEvent`, `TestCache_EmitsHitMissMetrics` e `TestCache_RecordsHitEvent`, nos arquivos de teste de `protected.go` e `cache.go`.
+- **Testes do breaker:** Em [`internal/partner/telemetry_test.go`](/internal/partner/telemetry_test.go):
+  - `TestProtectedClientCountsTheTransitionToOpenInTheTransitionsMetric`: A abertura soma 1 em `circuit_breaker.transitions` com `partner`, `from` e `to`, só para a parceira afetada.
+  - `TestBreakerSettingsCountsEveryTransitionOfARecoveryCycle`: Um ciclo com prova falha e recuperação registra as quatro transições, com `open -> half-open` contada duas vezes.
+  - `TestProtectedClientAddsARejectionEventWhileOpenWithoutPersonalData`: A rejeição com o circuito aberto gera `circuit_breaker_rejected` com `partner`, `circuit_breaker.state` e `reason`, sem CPF, placa ou `quote_id`.
+  - `TestProtectedClientAddsARejectionEventWhileHalfOpenWithoutPersonalData`: O mesmo evento no meio aberto, com `reason` igual a `too_many_requests`.
+  - `TestProtectedClientAddsNoEventWhenTheCallGoesThrough`: A chamada liberada pelo breaker não gera evento.
+- **Testes do cache:** Em [`internal/quotation/telemetry_test.go`](/internal/quotation/telemetry_test.go):
+  - `TestCacheCountsHitsAndMissesPerTenantAndPartner`: `cache.hits` e `cache.misses` são contados por `tenant_id` e `partner`.
+  - `TestCacheCountsAMissWhenTheEntryExpiredOrTheStoreIsDown`: A entrada expirada e o Redis fora contam como miss.
+  - `TestCacheHitAddsASpanEventWithoutPersonalData`: O acerto gera `cache_hit` só com `partner`, sem CPF, placa ou `quote_id`.
+  - `TestCacheMissAddsNoSpanEvent`: O miss não gera evento.
+- **Limite do teste:** Os testes verificam a emissão pelo SDK do OpenTelemetry, com `ManualReader` para as métricas e `SpanRecorder` para os eventos. Eles não verificam o nome final no Prometheus, com o sufixo `_total`, que segue confirmado pela evidência da [seção 3.4](#34-resultados-após-a-intervenção).
 
 #### Biblioteca de circuit breaker
 
